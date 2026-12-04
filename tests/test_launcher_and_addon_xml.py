@@ -46,6 +46,6 @@ def test_addon_xml_context_visibility_restricts_dbtype():
     by_lib = {item.attrib["library"]: item.findtext("visible", "") for item in items}
 
     ctx_vis = by_lib["context.py"]
-    for media_type in ("movie", "tvshow", "season", "episode"):
+    for media_type in ("movie", "set", "tvshow", "season", "episode"):
         assert f"String.IsEqual(ListItem.DBType,{media_type})" in ctx_vis
     assert "musicvideo" not in ctx_vis

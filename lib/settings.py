@@ -12,11 +12,15 @@ ADDON_ID = "service.library.updatarr"
 @dataclass
 class UpdatarrSettings:
     process_movies: bool = True
+    process_sets: bool = False
     process_tvshows: bool = True
     process_episodes: bool = True
     check_poster: bool = True
     check_fanart: bool = True
     check_thumb: bool = True
+    check_clearlogo: bool = False
+    check_banner: bool = False
+    check_landscape: bool = False
     check_plot: bool = True
     check_title: bool = False
     check_rating: bool = False
@@ -29,6 +33,7 @@ class UpdatarrSettings:
     context_refresh_episodes: bool = True
     delay_ms: int = 3000
     batch_size: int = 100
+    unfixable_cooldown_days: int = 7
     debug_log: bool = False
     verbose_log: bool = False
     enable_schedule: bool = False
@@ -51,11 +56,15 @@ def read_settings() -> UpdatarrSettings:
     addon = _addon()
     return UpdatarrSettings(
         process_movies=addon.getSettingBool("process_movies"),
+        process_sets=addon.getSettingBool("process_sets"),
         process_tvshows=addon.getSettingBool("process_tvshows"),
         process_episodes=addon.getSettingBool("process_episodes"),
         check_poster=addon.getSettingBool("check_poster"),
         check_fanart=addon.getSettingBool("check_fanart"),
         check_thumb=addon.getSettingBool("check_thumb"),
+        check_clearlogo=addon.getSettingBool("check_clearlogo"),
+        check_banner=addon.getSettingBool("check_banner"),
+        check_landscape=addon.getSettingBool("check_landscape"),
         check_plot=addon.getSettingBool("check_plot"),
         check_title=addon.getSettingBool("check_title"),
         check_rating=addon.getSettingBool("check_rating"),
@@ -68,6 +77,7 @@ def read_settings() -> UpdatarrSettings:
         context_refresh_episodes=addon.getSettingBool("context_refresh_episodes"),
         delay_ms=_read_int(addon, "delay_ms", 3000, 0),
         batch_size=_read_int(addon, "batch_size", 100, 10),
+        unfixable_cooldown_days=_read_int(addon, "unfixable_cooldown_days", 7, 0),
         debug_log=addon.getSettingBool("debug_log"),
         verbose_log=addon.getSettingBool("verbose_log"),
         enable_schedule=addon.getSettingBool("enable_schedule"),
@@ -99,6 +109,10 @@ def addon_icon() -> str:
 def localized(string_id: int, fallback: str = "") -> str:
     try:
         text = _addon().getLocalizedString(string_id)
-        return text or fallback
+        if not text:
+            return fallback
+        if fallback and "%s" in fallback and text.count("%s") != fallback.count("%s"):
+            return fallback
+        return text
     except (RuntimeError, AttributeError):
         return fallback

@@ -22,7 +22,7 @@ def _warn_suspect_tvshow_path(item: LibraryItem, settings: UpdatarrSettings) -> 
 
 
 def refresh_item(item: LibraryItem, settings: UpdatarrSettings) -> bool:
-    if not settings.enable_scraper_pass:
+    if not settings.enable_scraper_pass or item.item_type == "set":
         return False
 
     if item.item_type in ("tvshow", "season"):

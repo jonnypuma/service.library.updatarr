@@ -37,6 +37,7 @@ class LibraryItem:
             "tvshow": "tvshowid",
             "season": "seasonid",
             "episode": "episodeid",
+            "set": "setid",
         }.get(self.item_type)
         if not key:
             return {}

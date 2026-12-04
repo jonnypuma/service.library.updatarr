@@ -10,6 +10,7 @@ import xbmc
 import xbmcaddon
 import xbmcgui
 
+from lib.cooldown_store import clear_cooldown_map
 from lib.job_store import UpdateJob, clear_job, has_resumable_job, load_job
 from lib.runner import (
     RunResult,
@@ -17,7 +18,7 @@ from lib.runner import (
     dry_run_summary_text,
     run,
 )
-from lib.settings import addon_name, localized, read_settings
+from lib.settings import addon_icon, addon_name, localized, read_settings
 
 ADDON_ID = "service.library.updatarr"
 _ADDON = xbmcaddon.Addon()
@@ -32,6 +33,8 @@ def _confirm_run(dry_run: bool) -> bool:
     scope_parts = []
     if settings.process_movies:
         scope_parts.append("movies")
+    if settings.process_sets:
+        scope_parts.append("movie sets")
     if settings.process_tvshows:
         scope_parts.append("TV shows")
     if settings.process_episodes:
@@ -152,6 +155,17 @@ def _handle_dry_run_result(dry_result: RunResult) -> None:
 
 
 def _execute(action: str) -> None:
+    if action == "clear_state":
+        clear_job()
+        clear_cooldown_map()
+        xbmcgui.Dialog().notification(
+            addon_name(),
+            localized(32086, "Cleared saved job and cooldown cache."),
+            addon_icon(),
+            4000,
+        )
+        return
+
     dry_run = action == "dry_run"
     full_run = action in ("", "run_now")
 

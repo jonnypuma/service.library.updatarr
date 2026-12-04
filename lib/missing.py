@@ -32,6 +32,12 @@ def art_types_to_check(settings: UpdatarrSettings) -> list[str]:
         types.append("fanart")
     if settings.check_thumb:
         types.append("thumb")
+    if settings.check_clearlogo:
+        types.append("clearlogo")
+    if settings.check_banner:
+        types.append("banner")
+    if settings.check_landscape:
+        types.append("landscape")
     return types
 
 
@@ -42,15 +48,17 @@ def missing_art_types(item: LibraryItem, settings: UpdatarrSettings) -> list[str
 
 def missing_metadata_fields(item: LibraryItem, settings: UpdatarrSettings) -> list[str]:
     missing: list[str] = []
-    # Kodi v22 GetSeasonDetails/SetSeasonDetails only expose title/art/userrating for seasons.
+    # Kodi v22 GetSeasonDetails/SetSeasonDetails only expose title/art/userrating for seasons;
+    # Movie Sets only expose title/plot/art (no rating/cast).
     is_season = item.item_type == "season"
+    supports_rating_cast = item.item_type not in ("season", "set")
     if settings.check_plot and not is_season and is_missing(item.plot):
         missing.append("plot")
     if settings.check_title and is_missing(item.title):
         missing.append("title")
-    if settings.check_rating and not is_season and is_missing_rating(item.extra.get("rating")):
+    if settings.check_rating and supports_rating_cast and is_missing_rating(item.extra.get("rating")):
         missing.append("rating")
-    if settings.check_cast and not is_season and is_missing(item.extra.get("cast")):
+    if settings.check_cast and supports_rating_cast and is_missing(item.extra.get("cast")):
         missing.append("cast")
     return missing
 

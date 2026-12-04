@@ -8,6 +8,11 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
+                <setting id="process_sets" type="boolean" label="32022" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
                 <setting id="process_tvshows" type="boolean" label="32011" help="">
                     <level>0</level>
                     <default>true</default>
@@ -31,6 +36,21 @@
                 <setting id="check_thumb" type="boolean" label="32015" help="">
                     <level>0</level>
                     <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="check_clearlogo" type="boolean" label="32023" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="check_banner" type="boolean" label="32024" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="check_landscape" type="boolean" label="32025" help="">
+                    <level>0</level>
+                    <default>false</default>
                     <control type="toggle"/>
                 </setting>
                 <setting id="check_plot" type="boolean" label="32016" help="">
@@ -76,14 +96,20 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
-                <setting id="ignore_nfo" type="boolean" label="32031" help="">
+                <setting id="ignore_nfo" type="boolean" label="32031" help="32080">
                     <level>0</level>
                     <default>false</default>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_scraper_pass">true</dependency>
+                    </dependencies>
                     <control type="toggle"/>
                 </setting>
                 <setting id="refresh_show_episodes" type="boolean" label="32032" help="">
                     <level>0</level>
                     <default>false</default>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_scraper_pass">true</dependency>
+                    </dependencies>
                     <control type="toggle"/>
                 </setting>
                 <setting id="context_refresh_episodes" type="boolean" label="32033" help="">
@@ -91,18 +117,21 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
-                <setting id="delay_ms" type="integer" label="32034" help="">
+                <setting id="delay_ms" type="integer" label="32034" help="32081">
                     <level>0</level>
                     <default>3000</default>
                     <constraints>
                         <minimum>0</minimum>
                         <step>250</step>
                     </constraints>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_scraper_pass">true</dependency>
+                    </dependencies>
                     <control type="edit" format="integer">
                         <heading>32034</heading>
                     </control>
                 </setting>
-                <setting id="batch_size" type="integer" label="32035" help="">
+                <setting id="batch_size" type="integer" label="32035" help="32082">
                     <level>0</level>
                     <default>100</default>
                     <constraints>
@@ -111,6 +140,17 @@
                     </constraints>
                     <control type="edit" format="integer">
                         <heading>32035</heading>
+                    </control>
+                </setting>
+                <setting id="unfixable_cooldown_days" type="integer" label="32036" help="32083">
+                    <level>0</level>
+                    <default>7</default>
+                    <constraints>
+                        <minimum>0</minimum>
+                        <step>1</step>
+                    </constraints>
+                    <control type="edit" format="integer">
+                        <heading>32036</heading>
                     </control>
                 </setting>
             </group>
@@ -129,6 +169,9 @@
                         <minimum>1</minimum>
                         <step>1</step>
                     </constraints>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_schedule">true</dependency>
+                    </dependencies>
                     <control type="edit" format="integer">
                         <heading>32041</heading>
                     </control>
@@ -136,11 +179,17 @@
                 <setting id="run_while_idle" type="boolean" label="32042" help="">
                     <level>0</level>
                     <default>true</default>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_schedule">true</dependency>
+                    </dependencies>
                     <control type="toggle"/>
                 </setting>
                 <setting id="notify_on_schedule" type="boolean" label="32043" help="">
                     <level>0</level>
                     <default>true</default>
+                    <dependencies>
+                        <dependency type="enable" setting="enable_schedule">true</dependency>
+                    </dependencies>
                     <control type="toggle"/>
                 </setting>
                 <setting id="debug_log" type="boolean" label="32044" help="">
@@ -169,6 +218,13 @@
                     <data>RunAddon(service.library.updatarr,dry_run)</data>
                     <control type="button" format="action">
                         <close>true</close>
+                    </control>
+                </setting>
+                <setting id="clear_state" type="action" label="32084" help="32085">
+                    <level>0</level>
+                    <data>RunAddon(service.library.updatarr,clear_state)</data>
+                    <control type="button" format="action">
+                        <close>false</close>
                     </control>
                 </setting>
             </group>

@@ -4,7 +4,7 @@ Kodi add-on that fills in **missing metadata and artwork for items already in yo
 
 **Provider:** Skippy-McSkipface  
 **Add-on ID:** `service.library.updatarr`  
-**Version:** 2.3.0  
+**Version:** 2.4.0  
 **Requires:** Kodi 19+ (tested on Kodi v22 Piers)
 
 ## What it does
@@ -22,6 +22,7 @@ For each library item in scope, Library Updatarr:
 |---|---|
 | **Add-on settings → Run Now** | Full update for the configured scope |
 | **Add-on settings → Dry Run** | Scan only; shows counts and missing-field breakdown. If items need updates, offers **Run the update now?** without scanning again |
+| **Add-on settings → Clear saved job & cooldown cache** | Resets `update_job.json` and `unfixable_cache.json` |
 | **Context menu** | *Fix Missing Metadata/Artwork* or *Remove from library* (scoped; see below) |
 | **Background service** | Optional scheduled runs when enabled in settings |
 
@@ -30,6 +31,7 @@ For each library item in scope, Library Updatarr:
 | Selected item | What gets updated |
 |---|---|
 | **Movie** | That movie only |
+| **Movie set** | That movie set only |
 | **TV show** | Show + all seasons + all episodes (when *Include seasons and episodes…* is enabled; show-only when off) |
 | **Season** | That season + episodes in that season only |
 | **Episode** | That episode only |
@@ -38,8 +40,9 @@ For each library item in scope, Library Updatarr:
 
 Local files used (`.jpg`, `.png`, and `.jpeg` supported for artwork):
 
-- **Movie:** `<movie>.nfo` or `movie.nfo`, `<movie>-poster.<ext>` / `poster.<ext>`, `<movie>-fanart.<ext>` / `fanart.<ext>`, `<movie>-thumb.<ext>` / `thumb.<ext>`
-- **Show:** `tvshow.nfo`, `poster.<ext>`, etc. in the show folder — if Kodi's library path points at the TV root, Updatarr resolves the folder from episode paths or a subdir containing `tvshow.nfo`
+- **Movie:** `<movie>.nfo` or `movie.nfo`, `<movie>-poster.<ext>` / `poster.<ext>`, `fanart`, `thumb`, `clearlogo` / `logo`, `banner`, `landscape`
+- **Movie set:** `set.nfo` and `poster` / `fanart` / `clearlogo` / `banner` / `landscape` when member movies share a `<Set Name>/<Movie>/` collection folder
+- **Show:** `tvshow.nfo`, `poster.<ext>`, `clearlogo.<ext>`, etc. in the show folder — if Kodi's library path points at the TV root, Updatarr resolves the folder from episode paths or a verified subdir containing `tvshow.nfo`
 - **Season:** walks show subfolders for `season.nfo` / `seasonNN.nfo` (matched by `<seasonnumber>`), artwork beside that NFO, plus `seasonNN-poster.<ext>` at show root and NFO `<thumb>` URLs (note: Kodi v22 does not expose season `plot` via JSON-RPC, so local season plots cannot be pushed directly)
 - **Episode:** sidecar `*.nfo`, `<episode>-thumb.<ext>`, and `<episode>.tbn` next to the video file
 
@@ -64,7 +67,7 @@ If Kodi closes or you cancel mid-run, the next **Run Now** (or dry-run follow-up
 
 ### Scope
 
-Choose which item types to process and which fields count as “missing” (poster, fanart, thumb, plot, title, rating, cast).
+Choose which item types to process (movies, movie sets, TV shows, episodes) and which fields count as “missing” (poster, fanart, thumb, clearlogo, banner, landscape, plot, title, rating, cast).
 
 ### Local sources
 
@@ -78,6 +81,7 @@ Choose which item types to process and which fields count as “missing” (post
 - **Refresh episodes when refreshing a TV show** — `refreshepisodes` on show refresh.
 - **Delay between scraper refreshes** — pause between items (default **3000 ms**); increase if you see MySQL deadlock errors during large batch runs.
 - **Library query batch size** — paginated JSON-RPC page size when scanning.
+- **Skip unfixable items for (days)** — items still incomplete after local and scraper passes are cached in `unfixable_cache.json` and skipped on full/scheduled runs until the cooldown expires (default **7 days**, `0` = off; bypassed by context-menu runs).
 
 ### Scheduling
 

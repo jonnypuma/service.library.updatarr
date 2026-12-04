@@ -222,3 +222,51 @@ msgstr "Continue?"
 msgctxt "#32068"
 msgid "Error:\n%s"
 msgstr "Error:\n%s"
+
+msgctxt "#32022"
+msgid "Process movie sets"
+msgstr "Process movie sets"
+
+msgctxt "#32023"
+msgid "Check for missing clearlogo"
+msgstr "Check for missing clearlogo"
+
+msgctxt "#32024"
+msgid "Check for missing banner"
+msgstr "Check for missing banner"
+
+msgctxt "#32025"
+msgid "Check for missing landscape"
+msgstr "Check for missing landscape"
+
+msgctxt "#32036"
+msgid "Skip unfixable items for (days, 0 = off)"
+msgstr "Skip unfixable items for (days, 0 = off)"
+
+msgctxt "#32080"
+msgid "Tell Kodi scrapers to ignore local NFO files and fetch fresh metadata online."
+msgstr "Tell Kodi scrapers to ignore local NFO files and fetch fresh metadata online."
+
+msgctxt "#32081"
+msgid "Pause between item updates to avoid overloading scrapers or causing MySQL deadlocks."
+msgstr "Pause between item updates to avoid overloading scrapers or causing MySQL deadlocks."
+
+msgctxt "#32082"
+msgid "Number of library entries fetched per JSON-RPC page during scanning."
+msgstr "Number of library entries fetched per JSON-RPC page during scanning."
+
+msgctxt "#32083"
+msgid "Items that remain incomplete after local and scraper passes are skipped on full/scheduled runs until this cooldown expires."
+msgstr "Items that remain incomplete after local and scraper passes are skipped on full/scheduled runs until this cooldown expires."
+
+msgctxt "#32084"
+msgid "Clear saved job and cooldown cache"
+msgstr "Clear saved job and cooldown cache"
+
+msgctxt "#32085"
+msgid "Delete any paused update job and reset the unfixable-item cooldown cache."
+msgstr "Delete any paused update job and reset the unfixable-item cooldown cache."
+
+msgctxt "#32086"
+msgid "Cleared saved job and cooldown cache."
+msgstr "Cleared saved job and cooldown cache."

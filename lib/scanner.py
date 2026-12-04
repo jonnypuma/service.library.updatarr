@@ -5,8 +5,13 @@ from __future__ import annotations
 import xbmc
 import xbmcgui
 
-from lib.kodi_fields import SEASON_GET_PROPERTIES, SEASON_LIST_PROPERTIES, TVSHOW_GET_PROPERTIES
 from lib.jsonrpc import jsonrpc, log
+from lib.kodi_fields import (
+    SEASON_GET_PROPERTIES,
+    SEASON_LIST_PROPERTIES,
+    SET_GET_PROPERTIES,
+    TVSHOW_GET_PROPERTIES,
+)
 from lib.models import LibraryItem
 from lib.settings import UpdatarrSettings
 from lib.verbose_log import verbose_log
@@ -33,6 +38,7 @@ def _update_scan_progress(
     if progress:
         progress.update(percent, message)
 
+
 MOVIE_PROPERTIES = ["art", "plot", "title", "file", "rating", "cast", "uniqueid", "imdbnumber"]
 TVSHOW_PROPERTIES = TVSHOW_GET_PROPERTIES
 EPISODE_PROPERTIES = [
@@ -43,10 +49,12 @@ EPISODE_PROPERTIES = [
     "season",
     "episode",
     "showtitle",
+    "tvshowid",
     "rating",
     "cast",
 ]
 SEASON_PROPERTIES = SEASON_GET_PROPERTIES
+SET_PROPERTIES = SET_GET_PROPERTIES
 
 
 def _movie_from_payload(payload: dict) -> LibraryItem:
@@ -63,6 +71,25 @@ def _movie_from_payload(payload: dict) -> LibraryItem:
             "uniqueid": payload.get("uniqueid"),
             "imdbnumber": payload.get("imdbnumber"),
         },
+    )
+
+
+def _set_from_payload(payload: dict) -> LibraryItem:
+    extra: dict = {}
+    if "movies" in payload and isinstance(payload.get("movies"), list):
+        extra["member_files"] = [
+            str(m.get("file"))
+            for m in payload["movies"]
+            if isinstance(m, dict) and m.get("file")
+        ]
+    return LibraryItem(
+        item_type="set",
+        item_id=int(payload.get("setid", 0)),
+        title=str(payload.get("title") or ""),
+        file_path="",
+        plot=str(payload.get("plot") or ""),
+        art=dict(payload.get("art") or {}),
+        extra=extra,
     )
 
 
@@ -166,6 +193,25 @@ def fetch_movies(
     return [_movie_from_payload(p) for p in payloads if p.get("movieid")]
 
 
+def fetch_sets(
+    settings: UpdatarrSettings,
+    *,
+    progress: xbmcgui.DialogProgress | None = None,
+    monitor: xbmc.Monitor | None = None,
+) -> list[LibraryItem]:
+    _update_scan_progress(progress, "Scanning movie sets…")
+    payloads = _paginated_get(
+        "VideoLibrary.GetMovieSets",
+        "sets",
+        SET_PROPERTIES,
+        settings,
+        progress=progress,
+        monitor=monitor,
+        progress_label="Scanning movie sets",
+    )
+    return [_set_from_payload(p) for p in payloads if p.get("setid")]
+
+
 def fetch_tvshows(
     settings: UpdatarrSettings,
     *,
@@ -211,11 +257,22 @@ def fetch_all_episodes(
     monitor: xbmc.Monitor | None = None,
     shows: list[LibraryItem] | None = None,
 ) -> list[LibraryItem]:
-    episodes: list[LibraryItem] = []
-    show_list = shows if shows is not None else fetch_tvshows(settings, progress=progress, monitor=monitor)
-    total = len(show_list)
+    if shows is None:
+        _update_scan_progress(progress, "Scanning episodes…")
+        payloads = _paginated_get(
+            "VideoLibrary.GetEpisodes",
+            "episodes",
+            EPISODE_PROPERTIES,
+            settings,
+            progress=progress,
+            monitor=monitor,
+            progress_label="Scanning episodes",
+        )
+        return [_episode_from_payload(p) for p in payloads if p.get("episodeid")]
 
-    for index, show in enumerate(show_list):
+    episodes: list[LibraryItem] = []
+    total = len(shows)
+    for index, show in enumerate(shows):
         _check_cancel(progress, monitor)
         if total:
             percent = int((index / total) * 100)
@@ -244,6 +301,19 @@ def _season_from_payload(payload: dict, tvshowid: int = 0) -> LibraryItem:
 
 
 def fetch_item_details(item: LibraryItem, settings: UpdatarrSettings) -> LibraryItem | None:
+    if item.item_type == "set":
+        result = jsonrpc(
+            "VideoLibrary.GetMovieSetDetails",
+            {
+                "setid": item.item_id,
+                "properties": SET_PROPERTIES,
+                "movies": {"properties": ["file"], "limits": {"start": 0, "end": 5}},
+            },
+            debug=settings.debug_log,
+        )
+        payload = result.get("setdetails")
+        return _set_from_payload(payload) if payload else None
+
     method_map = {
         "movie": ("VideoLibrary.GetMovieDetails", "moviedetails", MOVIE_PROPERTIES),
         "tvshow": ("VideoLibrary.GetTVShowDetails", "tvshowdetails", TVSHOW_PROPERTIES),
@@ -403,6 +473,9 @@ def fetch_items_for_scope(
         if item_type == "movie":
             details = fetch_item_details(LibraryItem("movie", item_id), settings)
             return [details] if details else []
+        if item_type == "set":
+            details = fetch_item_details(LibraryItem("set", item_id), settings)
+            return [details] if details else []
         if item_type == "tvshow":
             details = fetch_item_details(LibraryItem("tvshow", item_id), settings)
             if not details:
@@ -421,18 +494,15 @@ def fetch_items_for_scope(
 
     if settings.process_movies:
         items.extend(fetch_movies(settings, progress=progress, monitor=monitor))
+    if settings.process_sets:
+        items.extend(fetch_sets(settings, progress=progress, monitor=monitor))
     if settings.process_tvshows:
         shows = fetch_tvshows(settings, progress=progress, monitor=monitor)
         items.extend(shows)
         for show in shows:
             items.extend(fetch_seasons_for_show(show.item_id, settings, progress=progress, monitor=monitor))
     if settings.process_episodes:
-        shows = (
-            [item for item in items if item.item_type == "tvshow"]
-            if settings.process_tvshows
-            else fetch_tvshows(settings, progress=progress, monitor=monitor)
-        )
-        items.extend(fetch_all_episodes(settings, progress=progress, monitor=monitor, shows=shows))
+        items.extend(fetch_all_episodes(settings, progress=progress, monitor=monitor))
 
     log(f"Fetched {len(items)} library item(s) for scope={scope}")
     return items

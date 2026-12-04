@@ -5,6 +5,7 @@ from __future__ import annotations
 TVSHOW_GET_PROPERTIES = ["art", "plot", "title", "file", "rating", "cast", "uniqueid"]
 SEASON_GET_PROPERTIES = ["art", "title", "season", "tvshowid"]
 SEASON_LIST_PROPERTIES = ["season", "title", "art"]
+SET_GET_PROPERTIES = ["art", "plot", "title"]
 
 TVSHOW_SET_FIELDS = frozenset(
     {
@@ -36,12 +37,14 @@ TVSHOW_SET_FIELDS = frozenset(
 )
 
 SEASON_SET_FIELDS = frozenset({"art", "userrating", "title"})
+SET_SET_FIELDS = frozenset({"art", "plot", "title"})
 
 _SET_DETAILS_METHODS: dict[str, tuple[str, str]] = {
     "movie": ("VideoLibrary.SetMovieDetails", "movieid"),
     "tvshow": ("VideoLibrary.SetTVShowDetails", "tvshowid"),
     "season": ("VideoLibrary.SetSeasonDetails", "seasonid"),
     "episode": ("VideoLibrary.SetEpisodeDetails", "episodeid"),
+    "set": ("VideoLibrary.SetMovieSetDetails", "setid"),
 }
 
 
@@ -84,5 +87,8 @@ def sanitize_set_details(item_type: str, details: dict) -> dict:
 
     if item_type == "season":
         return {key: value for key, value in details.items() if key in SEASON_SET_FIELDS}
+
+    if item_type == "set":
+        return {key: value for key, value in details.items() if key in SET_SET_FIELDS}
 
     return dict(details)

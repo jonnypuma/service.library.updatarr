@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import xml.etree.ElementTree as ET
 
@@ -11,12 +10,22 @@ import xbmcvfs
 
 from lib.jsonrpc import jsonrpc, log
 from lib.kodi_fields import build_set_arts_params, sanitize_set_details
-from lib.missing import missing_art_types, missing_metadata_fields
+from lib.missing import is_missing, missing_art_types, missing_metadata_fields
 from lib.models import LibraryItem
+from lib.nfo_xml import read_nfo_root
 from lib.settings import UpdatarrSettings
 from lib.show_folder import resolve_show_media_dir
 from lib.verbose_log import verbose_log
-from lib.vfs import vfs_isdir, vfs_listdir
+from lib.vfs import (
+    vfs_basename,
+    vfs_dirname,
+    vfs_isdir,
+    vfs_join,
+    vfs_listdir,
+    vfs_path,
+    vfs_rstrip,
+    vfs_splitext,
+)
 
 _ID_TAG_MAP = {
     "tvdbid": "tvdb",
@@ -38,13 +47,17 @@ def clear_season_nfo_index() -> None:
 _ART_EXTENSIONS = (".jpg", ".png", ".jpeg")
 
 _FLAT_SEASON_NFO_RE = re.compile(r"^season(\d+)\.nfo$", re.IGNORECASE)
+_YEAR_SUFFIX_RE = re.compile(r"\s*\(\d{4}\)\s*$")
+_NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
 
-_SEASON_ART_FILES = (
-    ("poster", "poster.jpg"),
-    ("fanart", "fanart.jpg"),
-    ("thumb", "thumb.jpg"),
-    ("banner", "banner.jpg"),
-    ("landscape", "landscape.jpg"),
+_SEASON_ART_STEMS = (
+    ("poster", "poster"),
+    ("fanart", "fanart"),
+    ("thumb", "thumb"),
+    ("banner", "banner"),
+    ("landscape", "landscape"),
+    ("clearlogo", "clearlogo"),
+    ("clearlogo", "logo"),
 )
 
 _SEASON_FLAT_ART_PARTS = (
@@ -53,41 +66,69 @@ _SEASON_FLAT_ART_PARTS = (
     ("fanart", "fanart"),
     ("landscape", "landscape"),
     ("thumb", "thumb"),
+    ("clearlogo", "clearlogo"),
 )
 
-# NFO <thumb aspect="..."> labels often differ from Kodi SetArt types (e.g. poster vs thumb).
+# NFO <thumb aspect="..."> labels often differ from Kodi Set*Details art keys.
 _ART_URL_FALLBACKS: dict[str, tuple[str, ...]] = {
     "thumb": ("thumb", "poster", "characterart"),
     "fanart": ("fanart", "landscape", "banner", "poster"),
     "poster": ("poster", "thumb"),
     "banner": ("banner", "landscape", "poster"),
     "landscape": ("landscape", "banner", "fanart"),
+    "clearlogo": ("clearlogo", "logo"),
 }
+
+_SET_DETAILS_METHOD_MAP = {
+    "movie": "VideoLibrary.SetMovieDetails",
+    "tvshow": "VideoLibrary.SetTVShowDetails",
+    "season": "VideoLibrary.SetSeasonDetails",
+    "episode": "VideoLibrary.SetEpisodeDetails",
+    "set": "VideoLibrary.SetMovieSetDetails",
+}
+
+
+def _normalize_title_key(name: str) -> str:
+    stripped = _YEAR_SUFFIX_RE.sub("", (name or "").strip())
+    return _NON_ALNUM_RE.sub("", stripped).casefold()
+
+
+def _resolve_set_folder(item: LibraryItem) -> str:
+    """Resolve a dedicated Movie Set folder when member movies live under <Set Name>/<Movie>/."""
+    member_files = item.extra.get("member_files") if isinstance(item.extra, dict) else None
+    if not member_files or not item.title:
+        return ""
+    target_key = _normalize_title_key(item.title)
+    if not target_key:
+        return ""
+    for fpath in member_files:
+        if not fpath or str(fpath).startswith("videodb://"):
+            continue
+        movie_dir = vfs_dirname(str(fpath))
+        parent_dir = vfs_dirname(movie_dir)
+        if parent_dir and _normalize_title_key(vfs_basename(parent_dir)) == target_key:
+            return parent_dir
+    return ""
 
 
 def _show_folder_for_item(item: LibraryItem, settings: UpdatarrSettings) -> str:
     if item.item_type in ("tvshow", "season"):
         return resolve_show_media_dir(item, settings)
 
+    if item.item_type == "set":
+        return _resolve_set_folder(item)
+
     if item.file_path and not item.file_path.startswith("videodb://"):
         if item.item_type in ("movie", "episode"):
-            return os.path.dirname(item.file_path)
-        return item.file_path
+            return vfs_dirname(item.file_path)
+        return vfs_rstrip(item.file_path)
 
     return ""
 
 
-def _kodi_path(path: str) -> str:
-    return path.replace("\\", "/")
-
-
-def _join_path(base: str, name: str) -> str:
-    return _kodi_path(os.path.join(base, name.rstrip("/\\")))
-
-
 def _path_depth_under(root: str, path: str) -> int:
-    root_norm = _kodi_path(root).rstrip("/")
-    path_norm = _kodi_path(path)
+    root_norm = vfs_rstrip(root)
+    path_norm = vfs_path(path)
     if not path_norm.startswith(root_norm):
         return 999
     remainder = path_norm[len(root_norm) :].strip("/")
@@ -97,7 +138,7 @@ def _path_depth_under(root: str, path: str) -> int:
 
 
 def _file_stat_line(path: str) -> str:
-    local = _kodi_path(path)
+    local = vfs_path(path)
     try:
         if not xbmcvfs.exists(path):
             return f"{local} (missing)"
@@ -119,7 +160,7 @@ def _walk_files(root: str, max_depth: int = SEASON_WALK_MAX_DEPTH) -> list[str]:
             return
 
         for name, is_dir in vfs_listdir(current):
-            full = _join_path(current, name)
+            full = vfs_join(current, name)
             if is_dir:
                 walk(full, depth + 1)
             else:
@@ -129,21 +170,7 @@ def _walk_files(root: str, max_depth: int = SEASON_WALK_MAX_DEPTH) -> list[str]:
     return files
 
 
-def _parse_nfo(path: str) -> dict:
-    if not xbmcvfs.exists(path):
-        return {}
-
-    try:
-        handle = xbmcvfs.File(path)
-        raw = handle.read()
-        handle.close()
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        root = ET.fromstring(raw)
-    except (ET.ParseError, OSError, ValueError) as exc:
-        log(f"Failed to parse NFO {path}: {exc}", xbmc.LOGWARNING)
-        return {}
-
+def _parse_nfo_root(root: ET.Element) -> dict:
     data: dict = {}
 
     def text(tag: str) -> str | None:
@@ -156,6 +183,12 @@ def _parse_nfo(path: str) -> dict:
         value = text(tag)
         if value:
             data[tag] = value
+
+    # Movie set NFOs sometimes use <overview> instead of <plot>.
+    if "plot" not in data:
+        overview = text("overview")
+        if overview:
+            data["plot"] = overview
 
     seasonplots: dict[int, str] = {}
     for node in root.findall("./seasonplot"):
@@ -252,12 +285,19 @@ def _parse_nfo(path: str) -> dict:
     return data
 
 
+def _parse_nfo(path: str) -> dict:
+    root = read_nfo_root(path)
+    if root is None:
+        return {}
+    return _parse_nfo_root(root)
+
+
 def _season_number_for_nfo(path: str, nfo_data: dict) -> int | None:
     seasonnumber = nfo_data.get("seasonnumber")
     if isinstance(seasonnumber, int) and seasonnumber > 0:
         return seasonnumber
 
-    base = os.path.basename(path)
+    base = vfs_basename(path)
     match = _FLAT_SEASON_NFO_RE.match(base)
     if match:
         return int(match.group(1))
@@ -270,7 +310,7 @@ def _index_season_nfos(show_dir: str, settings: UpdatarrSettings) -> list[tuple[
 
     indexed: list[tuple[str, int | None]] = []
     for file_path in _walk_files(show_dir):
-        base = os.path.basename(file_path)
+        base = vfs_basename(file_path)
         base_lower = base.lower()
         if base_lower == "season.nfo" or _FLAT_SEASON_NFO_RE.match(base):
             nfo_data = _parse_nfo(file_path)
@@ -301,7 +341,7 @@ def _pick_season_nfo(
     if len(matches) > 1:
         verbose_log(
             settings,
-            f"Season {season}: multiple season.nfo matches; using shallowest {_kodi_path(chosen)}",
+            f"Season {season}: multiple season.nfo matches; using shallowest {vfs_path(chosen)}",
         )
     return chosen, indexed
 
@@ -313,14 +353,14 @@ def _season_nfo_search_summary(
 ) -> str:
     if not show_dir:
         return "(no show folder)"
-    lines = [f"walked {_kodi_path(show_dir)} depth<={SEASON_WALK_MAX_DEPTH}"]
+    lines = [f"walked {vfs_path(show_dir)} depth<={SEASON_WALK_MAX_DEPTH}"]
     if not indexed:
         lines.append("no season.nfo or seasonNN.nfo files found")
     else:
         for path, num in indexed:
             marker = " *" if num == season else ""
             lines.append(
-                f"  {_kodi_path(path)} seasonnumber={num if num is not None else 'unknown'}{marker}",
+                f"  {vfs_path(path)} seasonnumber={num if num is not None else 'unknown'}{marker}",
             )
     return "; ".join(lines)
 
@@ -328,7 +368,7 @@ def _season_nfo_search_summary(
 def _tvshow_nfo_path(show_dir: str) -> str | None:
     if not show_dir:
         return None
-    path = os.path.join(show_dir, "tvshow.nfo")
+    path = vfs_join(show_dir, "tvshow.nfo")
     return path if xbmcvfs.exists(path) else None
 
 
@@ -349,16 +389,16 @@ def _nfo_candidates_for_item(item: LibraryItem, settings: UpdatarrSettings) -> l
     if item.item_type == "movie":
         if not item.file_path:
             return []
-        base, _ = os.path.splitext(item.file_path)
-        media_dir = os.path.dirname(item.file_path)
+        base, _ = vfs_splitext(item.file_path)
+        media_dir = vfs_dirname(item.file_path)
         candidates = [f"{base}.nfo"]
         if media_dir:
-            candidates.append(os.path.join(media_dir, "movie.nfo"))
+            candidates.append(vfs_join(media_dir, "movie.nfo"))
         return candidates
 
     if item.item_type == "tvshow":
         media_dir = _show_folder_for_item(item, settings)
-        return [os.path.join(media_dir, "tvshow.nfo")] if media_dir else []
+        return [vfs_join(media_dir, "tvshow.nfo")] if media_dir else []
 
     if item.item_type == "season":
         show_dir = _show_folder_for_item(item, settings)
@@ -370,8 +410,12 @@ def _nfo_candidates_for_item(item: LibraryItem, settings: UpdatarrSettings) -> l
     if item.item_type == "episode":
         if not item.file_path:
             return []
-        base, _ = os.path.splitext(item.file_path)
+        base, _ = vfs_splitext(item.file_path)
         return [f"{base}.nfo"]
+
+    if item.item_type == "set":
+        set_dir = _resolve_set_folder(item)
+        return [vfs_join(set_dir, "set.nfo")] if set_dir else []
 
     return []
 
@@ -389,7 +433,7 @@ def _resolve_nfo_path(item: LibraryItem, settings: UpdatarrSettings) -> tuple[st
         if tvshow_path:
             verbose_log(
                 settings,
-                f"NFO seasonplot fallback for {item.display_title} from {_kodi_path(tvshow_path)}",
+                f"NFO seasonplot fallback for {item.display_title} from {vfs_path(tvshow_path)}",
             )
             return tvshow_path, candidates + [tvshow_path]
         verbose_log(
@@ -413,9 +457,9 @@ def _season_nfo_folder(item: LibraryItem, settings: UpdatarrSettings) -> str | N
     if not matched:
         return None
     # Flat seasonNN.nfo at show root uses seasonNN-poster.jpg naming, not show-level poster.jpg.
-    if _FLAT_SEASON_NFO_RE.match(os.path.basename(matched)):
+    if _FLAT_SEASON_NFO_RE.match(vfs_basename(matched)):
         return None
-    return os.path.dirname(matched)
+    return vfs_dirname(matched)
 
 
 def _append_art_variants(
@@ -436,24 +480,37 @@ def _artwork_candidates(
     if item.item_type == "movie":
         if not item.file_path:
             return []
-        base, _ = os.path.splitext(item.file_path)
-        media_dir = os.path.dirname(item.file_path)
-        for art_type in ("poster", "fanart", "thumb"):
+        base, _ = vfs_splitext(item.file_path)
+        media_dir = vfs_dirname(item.file_path)
+        for art_type in ("poster", "fanart", "thumb", "clearlogo", "banner", "landscape"):
             _append_art_variants(candidates, art_type, f"{base}-{art_type}")
-            _append_art_variants(candidates, art_type, os.path.join(media_dir, art_type))
+            if media_dir:
+                _append_art_variants(candidates, art_type, vfs_join(media_dir, art_type))
+        _append_art_variants(candidates, "clearlogo", f"{base}-logo")
+        if media_dir:
+            _append_art_variants(candidates, "clearlogo", vfs_join(media_dir, "logo"))
+            _append_art_variants(candidates, "thumb", vfs_join(media_dir, "poster"))
     elif item.item_type == "episode":
         if not item.file_path:
             return []
-        base, _ = os.path.splitext(item.file_path)
+        base, _ = vfs_splitext(item.file_path)
         _append_art_variants(candidates, "thumb", f"{base}-thumb")
         candidates.append(("thumb", f"{base}.tbn"))
         _append_art_variants(candidates, "poster", f"{base}-thumb")
     elif item.item_type == "tvshow":
         media_dir = _show_folder_for_item(item, settings)
         if media_dir:
-            for art_type in ("poster", "fanart", "thumb"):
-                _append_art_variants(candidates, art_type, os.path.join(media_dir, art_type))
-            _append_art_variants(candidates, "thumb", os.path.join(media_dir, "poster"))
+            for art_type in ("poster", "fanart", "thumb", "clearlogo", "banner", "landscape"):
+                _append_art_variants(candidates, art_type, vfs_join(media_dir, art_type))
+            _append_art_variants(candidates, "clearlogo", vfs_join(media_dir, "logo"))
+            _append_art_variants(candidates, "thumb", vfs_join(media_dir, "poster"))
+    elif item.item_type == "set":
+        set_dir = _resolve_set_folder(item)
+        if set_dir:
+            for art_type in ("poster", "fanart", "thumb", "clearlogo", "banner", "landscape"):
+                _append_art_variants(candidates, art_type, vfs_join(set_dir, art_type))
+            _append_art_variants(candidates, "clearlogo", vfs_join(set_dir, "logo"))
+            _append_art_variants(candidates, "thumb", vfs_join(set_dir, "poster"))
     elif item.item_type == "season":
         season_num = f"{item.season:02d}"
         show_dir = _show_folder_for_item(item, settings)
@@ -462,12 +519,11 @@ def _artwork_candidates(
 
         season_folder = _season_nfo_folder(item, settings)
         if season_folder:
-            for art_type, filename in _SEASON_ART_FILES:
-                stem, _ = os.path.splitext(filename)
-                _append_art_variants(candidates, art_type, os.path.join(season_folder, stem))
+            for art_type, stem in _SEASON_ART_STEMS:
+                _append_art_variants(candidates, art_type, vfs_join(season_folder, stem))
             verbose_log(
                 settings,
-                f"Artwork season folder for {item.display_title}: {_kodi_path(season_folder)}",
+                f"Artwork season folder for {item.display_title}: {vfs_path(season_folder)}",
             )
         else:
             verbose_log(
@@ -476,11 +532,11 @@ def _artwork_candidates(
             )
 
         for art_type, part in _SEASON_FLAT_ART_PARTS:
-            _append_art_variants(candidates, art_type, os.path.join(show_dir, f"season{season_num}-{part}"))
+            _append_art_variants(candidates, art_type, vfs_join(show_dir, f"season{season_num}-{part}"))
 
         if season_folder:
-            _append_art_variants(candidates, "thumb", os.path.join(season_folder, "poster"))
-        _append_art_variants(candidates, "fanart", os.path.join(show_dir, "fanart"))
+            _append_art_variants(candidates, "thumb", vfs_join(season_folder, "poster"))
+        _append_art_variants(candidates, "fanart", vfs_join(show_dir, "fanart"))
 
     return candidates
 
@@ -544,7 +600,7 @@ def _build_details_payload(
     seasonplot_only = (
         item.item_type == "season"
         and nfo_path
-        and os.path.basename(nfo_path).lower() == "tvshow.nfo"
+        and vfs_basename(nfo_path).lower() == "tvshow.nfo"
     )
     if seasonplot_only:
         if "plot" in missing_fields:
@@ -564,37 +620,36 @@ def _build_details_payload(
         payload["title"] = nfo_data["title"]
     if "rating" in missing_fields and nfo_data.get("rating") is not None:
         payload["rating"] = nfo_data["rating"]
-    if item.item_type == "tvshow":
-        if nfo_data.get("premiered"):
-            payload["premiered"] = nfo_data["premiered"]
-        elif nfo_data.get("year") is not None:
-            payload["premiered"] = f"{nfo_data['year']}-01-01"
-    elif nfo_data.get("year") is not None:
-        payload["year"] = nfo_data["year"]
-    if nfo_data.get("mpaa"):
-        payload["mpaa"] = nfo_data["mpaa"]
-    if nfo_data.get("genre"):
-        payload["genre"] = nfo_data["genre"]
-    if nfo_data.get("uniqueid"):
+
+    # Do not overwrite existing metadata or count unfixable fields (e.g. cast-only) as NFO fixes.
+    if not payload:
+        return {}
+
+    extra = item.extra if isinstance(item.extra, dict) else {}
+    if nfo_data.get("uniqueid") and "uniqueid" in extra and is_missing(extra.get("uniqueid")):
         payload["uniqueid"] = nfo_data["uniqueid"]
 
     return payload
 
 
-def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
+def _resolve_artwork_map(
+    item: LibraryItem,
+    settings: UpdatarrSettings,
+    *,
+    preloaded_nfo: tuple[str | None, list[str], dict] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     if not settings.enable_local_artwork:
         verbose_log(settings, f"Artwork skip {item.display_title}: disabled")
-        return False
+        return {}, {}
 
     needed = set(missing_art_types(item, settings))
     if not needed:
         verbose_log(settings, f"Artwork skip {item.display_title}: no missing art types in settings check")
-        return False
+        return {}, {}
 
-    item_dict = item.item_dict()
-    if not item_dict:
+    if not item.item_dict():
         verbose_log(settings, f"Artwork skip {item.display_title}: no JSON-RPC item id")
-        return False
+        return {}, {}
 
     show_dir = _show_folder_for_item(item, settings)
     verbose_log(
@@ -602,12 +657,14 @@ def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
         f"Artwork scan {item.display_title}: needed={sorted(needed)} show_dir={show_dir or '(unknown)'}",
     )
 
-    nfo_data: dict = {}
-    nfo_path, _ = _resolve_nfo_path(item, settings)
-    if nfo_path:
-        nfo_data = _parse_nfo(nfo_path)
+    if preloaded_nfo is not None:
+        nfo_path, _, nfo_data = preloaded_nfo
+        nfo_data = dict(nfo_data)
+    else:
+        nfo_path, _ = _resolve_nfo_path(item, settings)
+        nfo_data = _parse_nfo(nfo_path) if nfo_path else {}
+
     if item.item_type == "season":
-        show_dir = _show_folder_for_item(item, settings)
         tvshow_path = _tvshow_nfo_path(show_dir)
         if tvshow_path and tvshow_path != nfo_path:
             tvshow_data = _parse_nfo(tvshow_path)
@@ -626,7 +683,7 @@ def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
         for art_path in paths_by_type.get(art_type, []):
             if not xbmcvfs.exists(art_path):
                 continue
-            art_to_set[art_type] = _kodi_path(art_path)
+            art_to_set[art_type] = vfs_path(art_path)
             sources_for_log[art_type] = _file_stat_line(art_path)
             found_local = True
             break
@@ -649,6 +706,76 @@ def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
             + (f"; NFO URL aspects available: {aspects}" if aspects else " and no NFO thumb URLs"),
         )
 
+    return art_to_set, sources_for_log
+
+
+def _resolve_nfo_details(
+    item: LibraryItem,
+    settings: UpdatarrSettings,
+    *,
+    preloaded_nfo: tuple[str | None, list[str], dict] | None = None,
+) -> tuple[dict, str]:
+    if not settings.enable_local_nfo:
+        verbose_log(settings, f"NFO skip {item.display_title}: local NFO disabled in settings")
+        return {}, ""
+
+    missing_fields = set(missing_metadata_fields(item, settings))
+    if not missing_fields:
+        verbose_log(settings, f"NFO skip {item.display_title}: no missing metadata fields")
+        return {}, ""
+
+    if preloaded_nfo is not None:
+        nfo_path, candidates, nfo_data = preloaded_nfo
+    else:
+        nfo_path, candidates = _resolve_nfo_path(item, settings)
+        nfo_data = _parse_nfo(nfo_path) if nfo_path else {}
+
+    if not nfo_path:
+        if item.item_type == "season":
+            show_dir = _show_folder_for_item(item, settings)
+            if show_dir:
+                _, indexed = _pick_season_nfo(show_dir, item.season, settings)
+                summary = _season_nfo_search_summary(show_dir, item.season, indexed)
+            else:
+                summary = "(no show folder)"
+            verbose_log(settings, f"NFO not found for {item.display_title}; {summary}")
+        else:
+            searched = "; ".join(_file_stat_line(path) for path in candidates) if candidates else "(no paths)"
+            verbose_log(settings, f"NFO not found for {item.display_title}; searched: {searched}")
+        return {}, ""
+
+    verbose_log(settings, f"NFO found for {item.display_title}: {_file_stat_line(nfo_path)}")
+
+    if not nfo_data:
+        verbose_log(settings, f"NFO empty/unparseable for {item.display_title}: {nfo_path}")
+        return {}, ""
+
+    raw_details = _build_details_payload(item, nfo_data, settings, nfo_path=nfo_path or "")
+    details = sanitize_set_details(item.item_type, raw_details)
+
+    if item.item_type == "season" and "plot" in raw_details and "plot" not in details:
+        verbose_log(
+            settings,
+            f"NFO season plot for {item.display_title} is not writable via SetSeasonDetails on Kodi v22",
+        )
+
+    dropped = sorted(set(raw_details.keys()) - set(details.keys()))
+    if dropped:
+        verbose_log(settings, f"NFO fields dropped for {item.display_title} (unsupported by Set API): {dropped}")
+
+    if not details:
+        verbose_log(
+            settings,
+            f"NFO no applicable fields for {item.display_title}: "
+            f"missing_in_library={sorted(missing_fields)} parsed={sorted(nfo_data.keys())}",
+        )
+        return {}, ""
+
+    return details, nfo_path
+
+
+def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
+    art_to_set, sources_for_log = _resolve_artwork_map(item, settings)
     if not art_to_set:
         return False
 
@@ -670,71 +797,17 @@ def apply_local_artwork(item: LibraryItem, settings: UpdatarrSettings) -> bool:
 
 
 def apply_local_nfo(item: LibraryItem, settings: UpdatarrSettings) -> bool:
-    if not settings.enable_local_nfo:
-        verbose_log(settings, f"NFO skip {item.display_title}: local NFO disabled in settings")
-        return False
-
-    missing_fields = set(missing_metadata_fields(item, settings))
-    if not missing_fields:
-        verbose_log(settings, f"NFO skip {item.display_title}: no missing metadata fields")
-        return False
-
-    nfo_path, candidates = _resolve_nfo_path(item, settings)
-    if not nfo_path:
-        if item.item_type == "season":
-            show_dir = _show_folder_for_item(item, settings)
-            if show_dir:
-                _, indexed = _pick_season_nfo(show_dir, item.season, settings)
-                summary = _season_nfo_search_summary(show_dir, item.season, indexed)
-            else:
-                summary = "(no show folder)"
-            verbose_log(settings, f"NFO not found for {item.display_title}; {summary}")
-        else:
-            searched = "; ".join(_file_stat_line(path) for path in candidates) if candidates else "(no paths)"
-            verbose_log(settings, f"NFO not found for {item.display_title}; searched: {searched}")
-        return False
-
-    verbose_log(settings, f"NFO found for {item.display_title}: {_file_stat_line(nfo_path)}")
-
-    nfo_data = _parse_nfo(nfo_path)
-    if not nfo_data:
-        verbose_log(settings, f"NFO empty/unparseable for {item.display_title}: {nfo_path}")
-        return False
-
-    missing_fields = set(missing_metadata_fields(item, settings))
-    raw_details = _build_details_payload(item, nfo_data, settings, nfo_path=nfo_path or "")
-    details = sanitize_set_details(item.item_type, raw_details)
-
-    if item.item_type == "season" and "plot" in raw_details and "plot" not in details:
-        verbose_log(
-            settings,
-            f"NFO season plot for {item.display_title} is not writable via SetSeasonDetails on Kodi v22",
-        )
-
-    dropped = sorted(set(raw_details.keys()) - set(details.keys()))
-    if dropped:
-        verbose_log(settings, f"NFO fields dropped for {item.display_title} (unsupported by Set API): {dropped}")
-
+    details, nfo_path = _resolve_nfo_details(item, settings)
     if not details:
-        verbose_log(
-            settings,
-            f"NFO no applicable fields for {item.display_title}: "
-            f"missing_in_library={sorted(missing_fields)} parsed={sorted(nfo_data.keys())}",
-        )
         return False
 
-    method_map = {
-        "movie": "VideoLibrary.SetMovieDetails",
-        "tvshow": "VideoLibrary.SetTVShowDetails",
-        "season": "VideoLibrary.SetSeasonDetails",
-        "episode": "VideoLibrary.SetEpisodeDetails",
-    }
-    method = method_map.get(item.item_type)
-    if not method:
+    method = _SET_DETAILS_METHOD_MAP.get(item.item_type)
+    item_dict = item.item_dict()
+    if not method or not item_dict:
         verbose_log(settings, f"NFO skip {item.display_title}: unsupported type {item.item_type}")
         return False
 
-    id_key = list(item.item_dict().keys())[0]
+    id_key = list(item_dict.keys())[0]
     params = {id_key: item.item_id, **details}
     verbose_log(
         settings,
@@ -749,6 +822,69 @@ def apply_local_nfo(item: LibraryItem, settings: UpdatarrSettings) -> bool:
 
 
 def apply_local_fixes(item: LibraryItem, settings: UpdatarrSettings) -> tuple[bool, bool]:
-    art_applied = apply_local_artwork(item, settings)
-    nfo_applied = apply_local_nfo(item, settings)
+    need_art = settings.enable_local_artwork and bool(missing_art_types(item, settings))
+    need_nfo = settings.enable_local_nfo and bool(missing_metadata_fields(item, settings))
+    if not need_art and not need_nfo:
+        return False, False
+
+    preloaded_nfo: tuple[str | None, list[str], dict] | None = None
+    if need_art or need_nfo:
+        nfo_path, candidates = _resolve_nfo_path(item, settings)
+        nfo_data = _parse_nfo(nfo_path) if nfo_path else {}
+        preloaded_nfo = (nfo_path, candidates, nfo_data)
+
+    art_to_set, sources_for_log = (
+        _resolve_artwork_map(item, settings, preloaded_nfo=preloaded_nfo) if need_art else ({}, {})
+    )
+    details, nfo_used_path = (
+        _resolve_nfo_details(item, settings, preloaded_nfo=preloaded_nfo) if need_nfo else ({}, "")
+    )
+
+    method = _SET_DETAILS_METHOD_MAP.get(item.item_type)
+    item_dict = item.item_dict()
+    if not method or not item_dict:
+        return False, False
+    id_key = list(item_dict.keys())[0]
+
+    # Fast path: combine artwork + NFO metadata into a single Set*Details JSON-RPC call.
+    if art_to_set and details:
+        combined_params = {id_key: item.item_id, **details, "art": dict(art_to_set)}
+        result = jsonrpc(method, combined_params, debug=settings.debug_log)
+        if not result.get("_error"):
+            log(f"Set local artwork {sorted(art_to_set.keys())} for {item.display_title}")
+            for art_type, source_desc in sources_for_log.items():
+                verbose_log(
+                    settings,
+                    f"Artwork applied {item.display_title} {art_type} via {method}: {source_desc}",
+                )
+            log(f"Applied local NFO fields to {item.display_title}: {list(details.keys())}")
+            verbose_log(
+                settings,
+                f"NFO applied {item.display_title} via {method}: fields={sorted(details.keys())} from {nfo_used_path}",
+            )
+            return True, True
+        verbose_log(
+            settings,
+            f"Combined Set*Details failed for {item.display_title}; retrying art and NFO separately",
+        )
+
+    art_applied = False
+    if art_to_set:
+        ok, used_method = _apply_item_arts(item, art_to_set, settings)
+        if ok:
+            art_applied = True
+            log(f"Set local artwork {sorted(art_to_set.keys())} for {item.display_title}")
+            for art_type, source_desc in sources_for_log.items():
+                verbose_log(
+                    settings,
+                    f"Artwork applied {item.display_title} {art_type} via {used_method}: {source_desc}",
+                )
+
+    nfo_applied = False
+    if details:
+        res = jsonrpc(method, {id_key: item.item_id, **details}, debug=settings.debug_log)
+        if not res.get("_error"):
+            nfo_applied = True
+            log(f"Applied local NFO fields to {item.display_title}: {list(details.keys())}")
+
     return art_applied, nfo_applied

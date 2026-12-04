@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import xbmc
 import xbmcgui
 
+from lib.cooldown_store import (
+    is_in_cooldown,
+    load_cooldown_map,
+    mark_unfixable,
+    save_cooldown_map,
+    unmark_unfixable,
+)
 from lib.job_store import (
     UpdateJob,
     clear_job,
     create_job,
-    load_job,
     record_to_item,
     save_job,
 )
@@ -25,11 +32,17 @@ from lib.scraper import refresh_item
 from lib.settings import UpdatarrSettings, addon_icon, addon_name, localized, read_settings
 from lib.show_folder import clear_show_folder_cache
 
+CHECKPOINT_EVERY_ITEMS = 10
+CHECKPOINT_EVERY_SECONDS = 5.0
+SCAN_SETTLE_POLL_SEC = 0.25
+SCAN_SETTLE_MAX_SEC = 30.0
+
 
 @dataclass
 class RunResult:
     scanned: int = 0
     skipped_complete: int = 0
+    skipped_cooldown: int = 0
     local_art_fixed: int = 0
     local_nfo_fixed: int = 0
     scraper_refreshed: int = 0
@@ -53,11 +66,17 @@ class RunResult:
         lines = [
             f"Scanned: {self.scanned}",
             f"Already complete: {self.skipped_complete}",
-            f"Local artwork applied: {self.local_art_fixed}",
-            f"Local NFO applied: {self.local_nfo_fixed}",
-            f"Scraper refreshes: {self.scraper_refreshed}",
-            f"Errors: {self.errors}",
         ]
+        if self.skipped_cooldown > 0:
+            lines.append(f"Skipped (cooldown): {self.skipped_cooldown}")
+        lines.extend(
+            [
+                f"Local artwork applied: {self.local_art_fixed}",
+                f"Local NFO applied: {self.local_nfo_fixed}",
+                f"Scraper refreshes: {self.scraper_refreshed}",
+                f"Errors: {self.errors}",
+            ]
+        )
         if self.resumed:
             lines.append("Resumed from saved job.")
         if self.canceled:
@@ -68,6 +87,7 @@ class RunResult:
 def _should_process_type(item_type: str, settings: UpdatarrSettings) -> bool:
     return {
         "movie": settings.process_movies,
+        "set": settings.process_sets,
         "tvshow": settings.process_tvshows,
         "episode": settings.process_episodes,
         "season": settings.process_tvshows,
@@ -87,6 +107,25 @@ def _sleep_throttle(
     return False
 
 
+def _wait_for_refresh_scan_to_settle(
+    progress: xbmcgui.DialogProgress | None,
+    monitor: xbmc.Monitor | None,
+    *,
+    max_wait_sec: float = SCAN_SETTLE_MAX_SEC,
+) -> bool:
+    """Wait for Kodi's asynchronous Refresh* scan flag to clear. Returns True if user/monitor canceled."""
+    deadline = time.monotonic() + max_wait_sec
+    while is_library_scanning() and time.monotonic() < deadline:
+        if (progress and progress.iscanceled()) or (monitor and monitor.abortRequested()):
+            return True
+        if monitor is not None:
+            if monitor.waitForAbort(SCAN_SETTLE_POLL_SEC):
+                return True
+        else:
+            xbmc.sleep(int(SCAN_SETTLE_POLL_SEC * 1000))
+    return False
+
+
 def _items_from_job(job: UpdateJob) -> list[LibraryItem]:
     return [record_to_item(record) for record in job.pending_items]
 
@@ -96,8 +135,12 @@ def _filter_missing_items(
     settings: UpdatarrSettings,
     progress: xbmcgui.DialogProgress | None,
     monitor: xbmc.Monitor | None = None,
-) -> list[LibraryItem]:
+    *,
+    cooldown_entries: dict[str, int] | None = None,
+    use_cooldown: bool = False,
+) -> tuple[list[LibraryItem], int]:
     missing_items: list[LibraryItem] = []
+    skipped_cooldown = 0
     total = len(candidates)
 
     for index, item in enumerate(candidates):
@@ -110,9 +153,16 @@ def _filter_missing_items(
                 percent=int((index / total) * 100),
             )
         if has_missing_data(item, settings):
+            if (
+                use_cooldown
+                and cooldown_entries is not None
+                and is_in_cooldown(item, cooldown_entries, settings.unfixable_cooldown_days)
+            ):
+                skipped_cooldown += 1
+                continue
             missing_items.append(item)
 
-    return missing_items
+    return missing_items, skipped_cooldown
 
 
 def _update_scan_progress(
@@ -132,6 +182,28 @@ def _apply_stats_to_result(result: RunResult, job: UpdateJob) -> None:
     result.errors = job.stats.errors
 
 
+def _maybe_checkpoint_job(
+    job: UpdateJob | None,
+    next_index: int,
+    last_saved_index: int,
+    last_save_mono: float,
+    *,
+    force: bool = False,
+) -> tuple[int, float]:
+    if job is None:
+        return last_saved_index, last_save_mono
+    job.next_index = next_index
+    now_mono = time.monotonic()
+    if (
+        force
+        or (next_index - last_saved_index) >= CHECKPOINT_EVERY_ITEMS
+        or (now_mono - last_save_mono) >= CHECKPOINT_EVERY_SECONDS
+    ):
+        save_job(job)
+        return next_index, now_mono
+    return last_saved_index, last_save_mono
+
+
 def _process_items(
     missing_items: list[LibraryItem],
     *,
@@ -141,26 +213,34 @@ def _process_items(
     job: UpdateJob | None,
     start_index: int = 0,
     monitor: xbmc.Monitor | None = None,
+    items_are_fresh: bool = True,
+    cooldown_entries: dict[str, int] | None = None,
+    track_cooldown: bool = False,
 ) -> None:
     total = len(missing_items)
     refreshed_tvshows: set[int] = set()
+    last_saved_index = start_index
+    last_save_mono = time.monotonic()
+    cooldown_dirty = False
+
+    def _flush_cooldown() -> None:
+        if track_cooldown and cooldown_dirty and cooldown_entries is not None:
+            save_cooldown_map(cooldown_entries)
 
     for index in range(start_index, total):
         item = missing_items[index]
 
         if monitor and monitor.abortRequested():
             result.canceled = True
-            if job is not None:
-                job.next_index = index
-                save_job(job)
+            _maybe_checkpoint_job(job, index, last_saved_index, last_save_mono, force=True)
+            _flush_cooldown()
             return
 
         if progress:
             if progress.iscanceled():
                 result.canceled = True
-                if job is not None:
-                    job.next_index = index
-                    save_job(job)
+                _maybe_checkpoint_job(job, index, last_saved_index, last_save_mono, force=True)
+                _flush_cooldown()
                 return
             percent = int((index / max(total, 1)) * 100)
             progress.update(percent, f"{item.display_title} — checking local sources…")
@@ -168,17 +248,21 @@ def _process_items(
         if is_library_scanning():
             log("Library scan started mid-run; stopping gracefully", xbmc.LOGWARNING)
             result.canceled = True
-            if job is not None:
-                job.next_index = index
-                save_job(job)
+            _maybe_checkpoint_job(job, index, last_saved_index, last_save_mono, force=True)
+            _flush_cooldown()
             return
 
         try:
-            current = fetch_item_details(item, settings) or item
+            need_detail_fetch = (not items_are_fresh) or (
+                item.item_type == "set" and "member_files" not in item.extra
+            )
+            current = (fetch_item_details(item, settings) or item) if need_detail_fetch else item
             if not has_missing_data(current, settings):
-                if job is not None:
-                    job.next_index = index + 1
-                    save_job(job)
+                if track_cooldown and cooldown_entries is not None and unmark_unfixable(current, cooldown_entries):
+                    cooldown_dirty = True
+                last_saved_index, last_save_mono = _maybe_checkpoint_job(
+                    job, index + 1, last_saved_index, last_save_mono
+                )
                 continue
 
             art_applied, nfo_applied = apply_local_fixes(current, settings)
@@ -191,11 +275,23 @@ def _process_items(
                 if job is not None:
                     job.stats.local_nfo_fixed = result.local_nfo_fixed
 
-            updated = fetch_item_details(current, settings) or current
+            updated = (
+                (fetch_item_details(current, settings) or current)
+                if (art_applied or nfo_applied)
+                else current
+            )
             if not has_missing_data(updated, settings):
-                if job is not None:
-                    job.next_index = index + 1
-                    save_job(job)
+                if track_cooldown and cooldown_entries is not None and unmark_unfixable(updated, cooldown_entries):
+                    cooldown_dirty = True
+                if art_applied or nfo_applied:
+                    if _sleep_throttle(settings, monitor):
+                        result.canceled = True
+                        _maybe_checkpoint_job(job, index + 1, last_saved_index, last_save_mono, force=True)
+                        _flush_cooldown()
+                        return
+                last_saved_index, last_save_mono = _maybe_checkpoint_job(
+                    job, index + 1, last_saved_index, last_save_mono
+                )
                 continue
 
             if progress:
@@ -217,29 +313,39 @@ def _process_items(
                     refreshed_tvshows.add(updated.tvshowid)
                 if job is not None:
                     job.stats.scraper_refreshed = result.scraper_refreshed
-                if _sleep_throttle(settings, monitor):
+                if _sleep_throttle(settings, monitor) or _wait_for_refresh_scan_to_settle(progress, monitor):
                     result.canceled = True
-                    if job is not None:
-                        job.next_index = index + 1
-                        save_job(job)
+                    _maybe_checkpoint_job(job, index + 1, last_saved_index, last_save_mono, force=True)
+                    _flush_cooldown()
                     return
-            elif art_applied or nfo_applied:
-                if _sleep_throttle(settings, monitor):
-                    result.canceled = True
-                    if job is not None:
-                        job.next_index = index + 1
-                        save_job(job)
-                    return
+                if track_cooldown and cooldown_entries is not None:
+                    after_scrape = fetch_item_details(updated, settings) or updated
+                    if has_missing_data(after_scrape, settings):
+                        mark_unfixable(updated, cooldown_entries)
+                        cooldown_dirty = True
+                    elif unmark_unfixable(updated, cooldown_entries):
+                        cooldown_dirty = True
+            else:
+                if track_cooldown and cooldown_entries is not None:
+                    mark_unfixable(updated, cooldown_entries)
+                    cooldown_dirty = True
+                if art_applied or nfo_applied:
+                    if _sleep_throttle(settings, monitor):
+                        result.canceled = True
+                        _maybe_checkpoint_job(job, index + 1, last_saved_index, last_save_mono, force=True)
+                        _flush_cooldown()
+                        return
         except Exception as exc:
             log(f"Error processing {item.display_title}: {exc}", xbmc.LOGERROR)
             result.errors += 1
             if job is not None:
                 job.stats.errors = result.errors
 
-        if job is not None:
-            job.next_index = index + 1
-            save_job(job)
+        last_saved_index, last_save_mono = _maybe_checkpoint_job(
+            job, index + 1, last_saved_index, last_save_mono
+        )
 
+    _flush_cooldown()
     if progress:
         progress.update(100, "Complete")
 
@@ -305,14 +411,19 @@ def _run_locked(
         result.errors += 1
         return result
 
+    use_cooldown = scope != "context" and settings.unfixable_cooldown_days > 0
+    cooldown_entries = load_cooldown_map() if use_cooldown else None
+
     job: UpdateJob | None = None
     missing_items: list[LibraryItem] = []
     start_index = 0
+    items_are_fresh = True
 
     if resume_job is not None:
         job = resume_job
         missing_items = _items_from_job(job)
         start_index = job.next_index
+        items_are_fresh = False
         result.scanned = job.scanned
         result.skipped_complete = job.skipped_complete
         result.missing_summary = dict(job.missing_summary)
@@ -323,6 +434,7 @@ def _run_locked(
         missing_items = list(from_dry_run.pending_items)
         result.scanned = from_dry_run.scanned
         result.skipped_complete = from_dry_run.skipped_complete
+        result.skipped_cooldown = from_dry_run.skipped_cooldown
         result.missing_summary = dict(from_dry_run.missing_summary)
         log(f"Starting update from dry run ({len(missing_items)} item(s))")
         if missing_items:
@@ -361,14 +473,22 @@ def _run_locked(
         else:
             candidates = [item for item in all_items if _should_process_type(item.item_type, settings)]
         try:
-            missing_items = _filter_missing_items(candidates, settings, progress, monitor)
+            missing_items, skipped_cd = _filter_missing_items(
+                candidates,
+                settings,
+                progress,
+                monitor,
+                cooldown_entries=cooldown_entries,
+                use_cooldown=use_cooldown,
+            )
         except ScanCanceled:
             result.canceled = True
             result.scan_canceled = True
             log("Library scan canceled by user")
             return result
         result.scanned = len(candidates)
-        result.skipped_complete = len(candidates) - len(missing_items)
+        result.skipped_cooldown = skipped_cd
+        result.skipped_complete = len(candidates) - len(missing_items) - skipped_cd
         result.missing_summary = summarize_missing(missing_items, settings)
 
         if dry_run:
@@ -401,6 +521,9 @@ def _run_locked(
         job=job,
         start_index=start_index,
         monitor=monitor,
+        items_are_fresh=items_are_fresh,
+        cooldown_entries=cooldown_entries,
+        track_cooldown=use_cooldown,
     )
 
     if result.canceled:
@@ -428,8 +551,10 @@ def dry_run_summary_text(result: RunResult) -> str:
     lines = [
         f"Items scanned: {result.scanned}",
         f"Already complete: {result.skipped_complete}",
-        f"Need updates: {result.need_updates}",
     ]
+    if result.skipped_cooldown > 0:
+        lines.append(f"Skipped (cooldown): {result.skipped_cooldown}")
+    lines.append(f"Need updates: {result.need_updates}")
     if result.missing_summary:
         lines.append("")
         lines.append("Missing field breakdown:")

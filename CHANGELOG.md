@@ -5,6 +5,28 @@ All notable changes to Library Updatarr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-04
+
+### Added
+
+- **Unfixable-item cooldown cache** — items that remain incomplete after local and scraper passes are cached in `unfixable_cache.json` and skipped during full/scheduled runs for a configurable number of days (default 7, `0` = disabled; bypassed on manual context-menu runs).
+- **Movie Sets & extended artwork** — optional support for Movie Sets (`process_sets`, context menu on `set`, `SetMovieSetDetails`) and missing `clearlogo` (`clearlogo`/`logo`), `banner`, and `landscape` checks/local files.
+- **Clear state action & settings polish** — added *Clear saved job and cooldown cache* button under Actions, `<dependencies>` to disable child settings when scrapers or scheduling are off, and setting tooltips.
+- **CI & packaging workflow** — added `.gitignore` and `.github/workflows/ci.yml` to run `pytest` on Python 3.11/3.12 and build a clean installable add-on `.zip`.
+
+### Changed
+
+- **Single-RPC local fixes & fewer detail queries** — `apply_local_fixes()` parses the NFO once and combines artwork + metadata into one `Set*Details` call; fresh runs skip redundant pre/post `Get*Details` round-trips; full-library episode scans paginate `VideoLibrary.GetEpisodes` directly; job checkpoints write periodically instead of on every item.
+- **Immediate UI refresh on remove** — *Remove from library* now triggers `Container.Refresh` so removed items disappear from the active Kodi view immediately.
+- **Assets & language cleanup** — resized `icon.png` to 512×512 PNG (71% smaller), removed deprecated `resources/language/English/` catalog, and untracked `.pyc`/IDE files.
+
+### Fixed
+
+- **TV show folder resolution & dotted show names** — `_normalize_show_path()` no longer truncates folder names containing dots (e.g. `Kaiju No. 8`, `Mr. Robot`); `_folder_from_subdir_scan()` now verifies `<uniqueid>` or `<title>` in `tvshow.nfo` instead of picking the first subfolder; `resolve_show_media_dir()` checks `_SHOW_FOLDER_CACHE` before querying `GetTVShowDetails`.
+- **VFS URL path handling** — replaced `os.path` manipulations with scheme-aware VFS helpers (`lib/vfs.py`) that handle trailing slashes and stop parent walks at SMB/CIFS share roots (`smb://host/share`).
+- **Scraper scan-settle race** — waits for Kodi's asynchronous `Refresh*` scan flag (`Library.IsScanningVideo`) to clear before advancing, preventing Updatarr from aborting its own batch run.
+- **Combination NFOs & strict NFO writes** — tolerates UTF-8 BOMs and trailing IMDb/TMDB URLs in NFO files (`lib/nfo_xml.py`), avoids overwriting non-missing fields (`year`/`genre`/`mpaa`), and avoids counting unfixable `cast`-only items as NFO-fixed.
+
 ## [2.3.0] - 2026-11-20
 
 ### Added

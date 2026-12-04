@@ -26,6 +26,7 @@ def _install_kodi_stubs() -> None:
         xbmc.LOGNONE = 5
         xbmc.log = MagicMock()
         xbmc.executeJSONRPC = MagicMock(return_value='{"jsonrpc":"2.0","id":1,"result":{}}')
+        xbmc.executebuiltin = MagicMock()
         xbmc.getCondVisibility = MagicMock(return_value=False)
         xbmc.getInfoLabel = MagicMock(return_value="")
         xbmc.sleep = MagicMock()
@@ -156,6 +157,7 @@ def _reset_kodi_state(monkeypatch):
     local_fixer.clear_season_nfo_index()
     monkeypatch.setattr(xbmc, "log", MagicMock())
     monkeypatch.setattr(xbmc, "sleep", MagicMock())
+    monkeypatch.setattr(xbmc, "executebuiltin", MagicMock())
     monkeypatch.setattr(xbmc, "getCondVisibility", MagicMock(return_value=False))
     monkeypatch.setattr(xbmc, "executeJSONRPC", MagicMock(return_value='{"jsonrpc":"2.0","id":1,"result":{}}'))
     monkeypatch.setattr(xbmcvfs, "exists", MagicMock(return_value=False))
